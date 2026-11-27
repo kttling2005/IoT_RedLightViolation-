@@ -1,6 +1,2 @@
-link dataset:
-https://drive.google.com/drive/folders/1bobFMAC5d2pdW05FNcHEPxD_eXbHUHuF?usp=sharing
-
-
-link nhãn:
-https://drive.google.com/drive/folders/1VlzklmlUfk-RzXJN1ThWlGpzvRcjY-2h?usp=sharing
+Mọi người ơi, file thuật toán chính ở file main_thread.py nha, ko phải main.py đâu.
+file app.py là để chạy app. 
