@@ -5,41 +5,51 @@ import argparse
 import numpy as np
 from pathlib import Path
 from ultralytics import YOLO
+import serial
+import time
+import mss
+from datetime import datetime
+from database import insert_violation
+from anpr.ocr import recognize_plate
+from database import insert_plate_recognition
+
+BASE_DIR = Path(__file__).resolve().parent
+
+FRAME_DIR = BASE_DIR / "evidence" / "frames"
+VEHICLE_DIR = BASE_DIR / "evidence" / "vehicles"
+PLATE_DIR = BASE_DIR / "evidence" / "plates"
+
+for folder in [FRAME_DIR, VEHICLE_DIR, PLATE_DIR]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+SERIAL_PORT = "/dev/cu.usbserial-0001"
+BAUD_RATE = 115200
+
+esp32 = serial.Serial(
+    SERIAL_PORT,
+    BAUD_RATE,
+    timeout=0.1
+)
+
+# Chờ ESP32 khởi động sau khi mở cổng Serial
+time.sleep(2)
+
+light_state = "UNKNOWN"
 
 
-# ============================================================
-# 1. TRAFFIC LIGHT STATE FROM DATASET FOLDER
-# ============================================================
+def read_esp32_light():
+    global light_state
 
-def infer_light_state(video_path):
-    """Infer the fixed traffic-light state from the video's parent folder.
+    while esp32.in_waiting:
+        message = esp32.readline().decode(
+            "utf-8", errors="ignore"
+        ).strip()
 
-    Supported folder names:
-      - dendo1, dendo2       -> RED
-      - denxanh1, denxanh 2  -> GREEN
+        if message in ["GREEN", "YELLOW", "RED"]:
+            light_state = message
+            print("Trang thai den:", light_state)
 
-    Spaces, underscores, and hyphens are ignored when matching names.
-    """
-    red_folders = {"dendo1", "dendo2"}
-    green_folders = {"denxanhhannam", "vt1denxanh"}
-
-    for parent in Path(video_path).resolve().parents:
-        normalized = "".join(
-            ch for ch in parent.name.lower()
-            if ch.isalnum()
-        )
-
-        if normalized in red_folders:
-            return "RED"
-        if normalized in green_folders:
-            return "GREEN"
-
-    raise ValueError(
-        f"Cannot infer traffic-light state from folder: {video_path}. "
-        "Expected a parent folder named Dendo1, dendo2, "
-        "denxanh_hannam, or vt1_denxanh. You can also set --light-state manually."
-    )
-
+    return light_state
 
 # ============================================================
 # 2. INTERACTIVE STOP LINE SELECTION
@@ -222,6 +232,79 @@ def check_line_crossing(
 
     return 0 <= projection <= 1
 
+def save_events_csv(events, csv_path):
+    if not events:
+        return
+
+    fieldnames = [
+        "frame_id",
+        "timestamp",
+        "vehicle_id",
+        "vehicle_type",
+        "light_state",
+        "violation",
+        "x",
+        "y",
+        "violation_id"
+    ]
+
+    with open(csv_path, mode="w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(
+            file,
+            fieldnames=fieldnames,
+            extrasaction="ignore"
+        )
+        writer.writeheader()
+        writer.writerows(events)
+
+def save_violation_images(frame, box, track_id, frame_id):
+    """
+    Save the violation frame and vehicle crop.
+    Return paths of saved images.
+    """
+
+    x1, y1, x2, y2 = map(int, box)
+
+    height, width = frame.shape[:2]
+
+    # Ensure bounding box stays inside the frame
+    x1 = max(0, min(x1, width))
+    x2 = max(0, min(x2, width))
+    y1 = max(0, min(y1, height))
+    y2 = max(0, min(y2, height))
+
+    if x2 <= x1 or y2 <= y1:
+        return None, None
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    filename = f"violation_{timestamp}_ID{track_id}_F{frame_id}"
+
+    frame_path = FRAME_DIR / f"{filename}.jpg"
+    vehicle_path = VEHICLE_DIR / f"{filename}.jpg"
+
+    # Save full frame
+    frame_saved = cv2.imwrite(str(frame_path), frame)
+
+    # Crop vehicle
+    vehicle_crop = frame[y1:y2, x1:x2]
+
+    vehicle_saved = cv2.imwrite(
+        str(vehicle_path),
+        vehicle_crop
+    )
+
+    if not frame_saved or not vehicle_saved:
+        print("[ERROR] Cannot save evidence images!")
+        return None, None
+
+    print(f"[IMAGE] Frame saved: {frame_path}")
+    print(f"[IMAGE] Vehicle saved: {vehicle_path}")
+
+    return (
+        str(frame_path.relative_to(BASE_DIR)),
+        str(vehicle_path.relative_to(BASE_DIR))
+    )
 
 # ============================================================
 # 3. MAIN DETECTION PIPELINE
@@ -231,17 +314,19 @@ def main(args):
 
     model = YOLO(args.model)
 
-    cap = cv2.VideoCapture(args.video)
+    video_path = args.video
+
+    cap = cv2.VideoCapture(video_path)
 
     if not cap.isOpened():
-        raise RuntimeError(f"Cannot open video: {args.video}")
+        raise RuntimeError(f"Cannot open video: {video_path}")
 
     fps = cap.get(cv2.CAP_PROP_FPS)
-    if fps <= 0:
-        fps = 25.0
-
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    print(f"Video resolution: {width}x{height}")
+    print(f"Video FPS: {fps}")
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -256,14 +341,18 @@ def main(args):
     # Select stop line interactively on the first frame.
     top_line_path = output_path.parent / "top_line.json"
 
+    # Read the first frame from the dataset video
     ret, first_frame = cap.read()
+
     if not ret:
         cap.release()
         writer.release()
-        raise RuntimeError("Cannot read the first frame of the input video.")
+        raise RuntimeError("Cannot read the first frame from video.")
 
     selected_line = select_stop_line(
-        first_frame, top_line_path, args.video
+        first_frame,
+        top_line_path,
+        video_path
     )
 
     if selected_line is None:
@@ -276,11 +365,11 @@ def main(args):
     line_start, line_end = selected_line
 
     # Restart video from the first frame after line selection.
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    # cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
     # Read the dataset label from the video folder name.
     # dendo1/dendo2 -> RED; denxanh1/denxanh 2 -> GREEN.
-    light_roi = select_light_roi(first_frame)
+    # light_roi = select_light_roi(first_frame)
 
     print("Traffic light detection initialized.")
 
@@ -303,11 +392,14 @@ def main(args):
 
     print("Starting vehicle tracking and stop-line crossing detection...")
 
-    PROCESS_FPS = 10
+    PROCESS_FPS = 30
 
     frame_interval = max(1, round(fps / PROCESS_FPS))
 
-    while cap.isOpened():
+    csv_path = output_path.with_name(
+        output_path.stem + "_events.csv"
+    )
+    while True:
 
         ret, frame = cap.read()
 
@@ -316,6 +408,25 @@ def main(args):
 
         frame_id += 1
 
+        #xem video trong luc xu ly
+        preview = frame.copy()
+
+        cv2.line(
+            preview,
+            line_start,
+            line_end,
+            (0, 255, 255),
+            3
+        )
+
+        cv2.imshow("Original Video - Processing", preview)
+
+        delay = max(1, int(1000 / fps))
+
+        if cv2.waitKey(delay) & 0xFF == ord("q"):
+            break
+            #
+
         if frame_id % frame_interval != 0:
             continue
 
@@ -323,7 +434,8 @@ def main(args):
         # A. TRAFFIC LIGHT STATE (FROM DATASET FOLDER LABEL)
         # ----------------------------------------------------
 
-        light_state = detect_light_state(frame, light_roi)
+        # light_state = detect_light_state(frame, light_roi)
+        light_state = read_esp32_light()
 
         # ----------------------------------------------------
         # B. YOLO + BYTETRACK
@@ -334,8 +446,8 @@ def main(args):
             persist=True,
             tracker="bytetrack.yaml",
             classes=[1, 2, 3, 5, 7],
-            conf=0.05,
-            imgsz=960,
+            conf=args.conf,
+            imgsz=640,
             verbose=False
         )
 
@@ -379,8 +491,8 @@ def main(args):
 
             ids = result.boxes.id.cpu().numpy().astype(int)
 
-            for box, track_id, class_id in zip(
-                boxes, ids, classes
+            for box, track_id, class_id, confidence in zip(
+                    boxes, ids, classes, confidences
             ):
 
                 if class_id not in vehicle_classes:
@@ -414,15 +526,13 @@ def main(args):
 
                         if crossed:
 
-                            violation = (
-                                light_state == "RED"
-                            )
+                            violation = (light_state == "RED")
+
+                            event_time = datetime.now()
 
                             event = {
                                 "frame_id": frame_id,
-                                "timestamp": round(
-                                    frame_id / fps, 3
-                                ),
+                                "timestamp": round(frame_id / fps, 3),
                                 "vehicle_id": track_id,
                                 "vehicle_type": vehicle_classes[class_id],
                                 "light_state": light_state,
@@ -431,7 +541,60 @@ def main(args):
                                 "y": bottom_y
                             }
 
+                            # Only save evidence and insert into DB
+                            # when the vehicle crosses during RED light.
+                            if violation:
+
+                                frame_path, vehicle_path = save_violation_images(
+                                    frame,
+                                    box,
+                                    track_id,
+                                    frame_id
+                                )
+
+                                if frame_path and vehicle_path:
+
+                                    # 1. Insert violation event into MySQL
+                                    violation_id = insert_violation(
+                                        camera_id=1,
+                                        vehicle_type=vehicle_classes[class_id].lower(),
+                                        tracker_vehicle_id=int(track_id),
+                                        violation_time=event_time,
+                                        confidence=float(confidence),
+                                        evidence_path=frame_path,
+                                        vehicle_image_path=vehicle_path,
+                                        frame_id=int(frame_id)
+                                    )
+
+                                    if violation_id:
+                                        event["violation_id"] = violation_id
+
+                                        # 2. Recognize license plate from vehicle image
+                                        print(f"[ANPR] Processing vehicle ID {track_id}...")
+
+                                        ocr_result = recognize_plate(vehicle_path)
+
+                                        # 3. Save OCR result into MySQL
+                                        insert_plate_recognition(
+                                            violation_id=violation_id,
+                                            predicted_plate=ocr_result["predicted_plate"],
+                                            ocr_confidence=ocr_result["ocr_confidence"],
+                                            plate_image_path=None
+                                        )
+
+                                        print(
+                                            f"[ANPR] Result: "
+                                            f"{ocr_result['predicted_plate']} | "
+                                            f"Confidence: {ocr_result['ocr_confidence']}"
+                                        )
+
+                                else:
+                                    print("[ERROR] Cannot save violation images!")
+
                             events.append(event)
+
+                            save_events_csv(events, csv_path)
+
                             processed_tracks.add(track_id)
 
                             print(
@@ -656,7 +819,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--video",
         # required=True,
-        default="input_test.mov",
+        default="real_traffic/1108.mov",
         help="Input video path (must be inside a labeled dataset folder)"
     )
 
